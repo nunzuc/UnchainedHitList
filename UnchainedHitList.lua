@@ -5,7 +5,6 @@ if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
 end
 
--- Globale Tastaturbelegungs-Texte (für WoW Keybindings-Menü)
 BINDING_HEADER_UNCHAINEDHITLIST = "Unchained Hit List"
 BINDING_NAME_UHL_ADD_TARGET = "Aktuelles Ziel auf Hit List setzen"
 BINDING_NAME_UHL_TOGGLE_UI = "Hit-List-Fenster öffnen/schließen"
@@ -16,22 +15,36 @@ local ALERT_COOLDOWN = 15
 local debugMode = false
 local lastSyncTime = 0
 local mainWindow = nil
-local RefreshListUI -- Vorwärtsdeklaration
+local RefreshListUI
 
-local syncSummary = {
-    timer = nil,
-    senders = {},
-    added = 0,
-    removed = 0,
-    receivedAny = false,
+-- Nur beim eigenen Login genau eine zusammenfassende Chat-Meldung ausgeben
+local ownLoginSyncPending = false
+local ownLoginSyncTimer = nil
+local loginSyncStats = { added = 0, removed = 0, anyPacket = false }
+
+local CLASS_COLORS = {
+    WARRIOR = "C79C6E",
+    PALADIN = "F58CBA",
+    HUNTER = "ABD473",
+    ROGUE = "FFF569",
+    PRIEST = "FFFFFF",
+    DEATHKNIGHT = "C41F3B",
+    SHAMAN = "0070DE",
+    MAGE = "69CCF0",
+    WARLOCK = "9482C9",
+    MONK = "00FF96",
+    DRUID = "FF7D0A",
+    DEMONHUNTER = "A330C9",
+    EVOKER = "33937F",
 }
 
+-- UTF-8 sicher behandeln: Realm-Suffix abtrennen, Kyrillisch & Akzente erhalten
 local function NormalizeName(rawName)
     if not rawName or rawName == "" then return nil end
     local shortName = strsplit("-", rawName)
     shortName = strtrim(shortName)
     if shortName == "" then return nil end
-    return shortName:sub(1, 1):upper() .. shortName:sub(2):lower()
+    return shortName
 end
 
 local function Print(msg)
@@ -44,52 +57,6 @@ local function Debug(msg)
     end
 end
 
-local function FlushSyncSummary()
-    syncSummary.timer = nil
-    if not syncSummary.receivedAny then return end
-
-    local senderList = {}
-    for s in pairs(syncSummary.senders) do
-        table.insert(senderList, s)
-    end
-    table.sort(senderList)
-
-    local senderText = (#senderList > 0) and (" von |cffffcc00" .. table.concat(senderList, ", ") .. "|r") or ""
-    local details = {}
-
-    if syncSummary.added > 0 then
-        table.insert(details, string.format("|cff00ff00+%d hinzugefügt|r", syncSummary.added))
-    end
-    if syncSummary.removed > 0 then
-        table.insert(details, string.format("|cffff6666-%d entfernt|r", syncSummary.removed))
-    end
-
-    if #details > 0 then
-        Print(string.format("Mit der Gilde gesynct%s (%s).", senderText, table.concat(details, ", ")))
-    else
-        Print(string.format("Mit der Gilde gesynct%s (bereits auf dem neuesten Stand).", senderText))
-    end
-
-    syncSummary.senders = {}
-    syncSummary.added = 0
-    syncSummary.removed = 0
-    syncSummary.receivedAny = false
-end
-
-local function QueueSyncSummary(senderName, deltaAdded, deltaRemoved)
-    syncSummary.receivedAny = true
-    if senderName then
-        syncSummary.senders[senderName] = true
-    end
-    syncSummary.added = syncSummary.added + (deltaAdded or 0)
-    syncSummary.removed = syncSummary.removed + (deltaRemoved or 0)
-
-    if syncSummary.timer then
-        syncSummary.timer:Cancel()
-    end
-    syncSummary.timer = C_Timer.NewTimer(0.4, FlushSyncSummary)
-end
-
 local function SendSyncMessage(payload)
     if not IsInGuild() then
         Debug("Nicht in einer Gilde - Versand abgebrochen.")
@@ -99,28 +66,98 @@ local function SendSyncMessage(payload)
     C_ChatInfo.SendAddonMessage(PREFIX, payload, "GUILD")
 end
 
--- Zentrale Add-Logik (für Chat, Target, Keybind & UI)
-local function AddTargetToHitList(rawName, rawReason)
+local function FormatLastSeen(ts)
+    if not ts or ts <= 0 then return "-" end
+    return date("%Y-%m-%d %H:%M", ts)
+end
+
+local function ColorizeName(name, classFile)
+    local hex = classFile and CLASS_COLORS[classFile] or "FFD100"
+    return string.format("|cff%s%s|r", hex, name)
+end
+
+local function EmitOwnLoginSummary()
+    ownLoginSyncPending = false
+    ownLoginSyncTimer = nil
+
+    local parts = {}
+    if loginSyncStats.added > 0 then
+        table.insert(parts, string.format("|cff00ff00+%d|r", loginSyncStats.added))
+    end
+    if loginSyncStats.removed > 0 then
+        table.insert(parts, string.format("|cffff6666-%d|r", loginSyncStats.removed))
+    end
+
+    if #parts > 0 then
+        Print(string.format("Mit der Gilde gesynct (%s).", table.concat(parts, ", ")))
+    else
+        Print("Mit der Gilde gesynct (aktuell).")
+    end
+
+    loginSyncStats.added = 0
+    loginSyncStats.removed = 0
+    loginSyncStats.anyPacket = false
+end
+
+local function ScheduleOwnLoginSummary(deltaAdded, deltaRemoved)
+    if not ownLoginSyncPending then return end
+    loginSyncStats.anyPacket = true
+    loginSyncStats.added = loginSyncStats.added + (deltaAdded or 0)
+    loginSyncStats.removed = loginSyncStats.removed + (deltaRemoved or 0)
+
+    if ownLoginSyncTimer then
+        ownLoginSyncTimer:Cancel()
+    end
+    ownLoginSyncTimer = C_Timer.NewTimer(1.2, EmitOwnLoginSummary)
+end
+
+local function SerializeEntry(name, data)
+    local safeReason = (data.reason or ""):gsub("[|;]", "/")
+    local safeBy = (data.by or "?"):gsub("[|;]", "")
+    local safeZone = (data.zone or ""):gsub("[|;]", "/")
+    local safeClass = (data.class or ""):gsub("[|;]", "")
+    return string.format("A|%s|%s|%s|%d|%d|%s|%s",
+        name,
+        safeReason,
+        safeBy,
+        data.ts or 0,
+        data.lastSeen or 0,
+        safeZone,
+        safeClass
+    )
+end
+
+local function AddTargetToHitList(rawName, rawReason, classFile, zoneName, lastSeenTs)
     local name = NormalizeName(rawName)
     if not name then
         Print("Bitte einen gültigen Spielernamen angeben.")
         return
     end
-    local reason = (rawReason and strtrim(rawReason) ~= "") and strtrim(rawReason) or "Kein Grund angegeben"
+
+    local prev = UnchainedHitListDB.list[name]
+    local reason = (rawReason and strtrim(rawReason) ~= "") and strtrim(rawReason)
+        or (prev and prev.reason)
+        or "KoS"
     local now = time()
-    local me = NormalizeName(UnitName("player"))
+    local me = NormalizeName(UnitName("player")) or "?"
 
     UnchainedHitListDB.removed[name] = nil
-    UnchainedHitListDB.list[name] = { reason = reason, by = me, ts = now }
-    Print(string.format("|cffffcc00%s|r auf die Hit List gesetzt (%s).", name, reason))
+    UnchainedHitListDB.list[name] = {
+        type = "KoS",
+        reason = reason,
+        by = me,
+        ts = now,
+        lastSeen = lastSeenTs or (prev and prev.lastSeen) or 0,
+        zone = (zoneName and zoneName ~= "") and zoneName or (prev and prev.zone) or "",
+        class = classFile or (prev and prev.class) or "",
+    }
 
-    local safeReason = reason:gsub("[|;]", "/")
-    SendSyncMessage(string.format("ADD|%s|%s|%s|%d", name, safeReason, me, now))
+    Print(string.format("|cffffcc00%s|r auf die Hit List gesetzt (%s).", name, reason))
+    SendSyncMessage(SerializeEntry(name, UnchainedHitListDB.list[name]))
 
     if RefreshListUI then RefreshListUI() end
 end
 
--- Schnelle Hilfsfunktion: Aktuelles Ziel hinzufügen
 local function AddCurrentTarget(customReason, sourceLabel)
     if not UnitExists("target") or not UnitIsPlayer("target") then
         Print("Kein gültiger Spieler im Ziel.")
@@ -130,20 +167,25 @@ local function AddCurrentTarget(customReason, sourceLabel)
         Print("Verbündete Spieler können nicht hinzugefügt werden.")
         return
     end
+
+    local _, classFile = UnitClass("target")
+    local zoneText = GetZoneText() or ""
     local reason = (customReason and strtrim(customReason) ~= "") and strtrim(customReason)
-        or (sourceLabel or "Schnell-Markierung auf Ziel")
-    AddTargetToHitList(UnitName("target"), reason)
+        or (sourceLabel or "KoS")
+
+    AddTargetToHitList(UnitName("target"), reason, classFile, zoneText, time())
 end
 
--- Globale Funktionen für Keybindings.xml / Tastaturbelegung
 function UHL_QuickAddTarget()
-    AddCurrentTarget(nil, "Per Tastenkürzel markiert")
+    AddCurrentTarget(nil, "Schnell-Markierung")
 end
 
--- Zentrale Remove-Logik (für Chat & UI)
 local function RemoveTargetFromHitList(rawName)
     local name = NormalizeName(rawName)
-    if not name then return end
+    if not name then
+        Print("Kein Name zum Entfernen angegeben.")
+        return
+    end
     local now = time()
 
     UnchainedHitListDB.list[name] = nil
@@ -154,56 +196,65 @@ local function RemoveTargetFromHitList(rawName)
     if RefreshListUI then RefreshListUI() end
 end
 
--- Eingehenden Sync anwenden (Add)
-local function ApplyAdd(name, reason, addedBy, timestamp, sourceSender)
+local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, classFile)
     name = NormalizeName(name)
     if not name then return false end
 
-    reason = (reason and reason ~= "") and reason or "Kein Grund angegeben"
+    reason = (reason and reason ~= "") and reason or "KoS"
     addedBy = addedBy or "?"
     timestamp = tonumber(timestamp) or time()
+    lastSeenTs = tonumber(lastSeenTs) or 0
+    zoneName = zoneName or ""
+    classFile = classFile or ""
 
     local removedTs = UnchainedHitListDB.removed[name]
     if removedTs and (removedTs + 60) >= timestamp then
-        Debug("Ignoriere ADD für " .. name .. " (bereits gelöscht).")
         return false
     end
 
     local existing = UnchainedHitListDB.list[name]
-    local isNewOrChanged = (not existing) or (existing.reason ~= reason) or ((existing.ts or 0) < timestamp)
+    local isNew = (existing == nil)
 
-    if existing and existing.ts and existing.ts >= timestamp then
+    if existing and existing.ts and existing.ts > (timestamp + 60) then
+        -- Nur neuere Sichtung/Zone übernehmen
+        if lastSeenTs > (existing.lastSeen or 0) then
+            existing.lastSeen = lastSeenTs
+            if zoneName ~= "" then existing.zone = zoneName end
+            if classFile ~= "" then existing.class = classFile end
+            if RefreshListUI then RefreshListUI() end
+        end
         return false
     end
 
     UnchainedHitListDB.list[name] = {
+        type = "KoS",
         reason = reason,
         by = addedBy,
         ts = timestamp,
+        lastSeen = math.max(lastSeenTs, (existing and existing.lastSeen) or 0),
+        zone = (zoneName ~= "") and zoneName or ((existing and existing.zone) or ""),
+        class = (classFile ~= "") and classFile or ((existing and existing.class) or ""),
     }
     UnchainedHitListDB.removed[name] = nil
 
-    if sourceSender then
-        QueueSyncSummary(sourceSender, isNewOrChanged and 1 or 0, 0)
+    if isNew then
+        ScheduleOwnLoginSummary(1, 0)
     end
     if RefreshListUI then RefreshListUI() end
     return true
 end
 
--- Eingehenden Sync anwenden (Remove)
-local function ApplyRemove(name, timestamp, sourceSender)
+local function ApplyRemove(name, timestamp)
     name = NormalizeName(name)
     if not name then return false end
 
     timestamp = tonumber(timestamp) or time()
-
     local existing = UnchainedHitListDB.list[name]
     if existing and existing.ts and existing.ts > (timestamp + 60) then
-        Debug("Ignoriere DEL für " .. name .. " (neuerer Eintrag vorhanden).")
         return false
     end
 
-    local hadEntry = (UnchainedHitListDB.list[name] ~= nil)
+    local hadEntry = (existing ~= nil)
     UnchainedHitListDB.list[name] = nil
 
     local prevRemoved = UnchainedHitListDB.removed[name] or 0
@@ -211,14 +262,13 @@ local function ApplyRemove(name, timestamp, sourceSender)
         UnchainedHitListDB.removed[name] = timestamp
     end
 
-    if sourceSender then
-        QueueSyncSummary(sourceSender, 0, hadEntry and 1 or 0)
+    if hadEntry then
+        ScheduleOwnLoginSummary(0, 1)
     end
     if RefreshListUI then RefreshListUI() end
     return true
 end
 
--- Komplette Datenbank gebündelt senden
 local function BroadcastFullSync()
     if not IsInGuild() then return end
 
@@ -228,7 +278,17 @@ local function BroadcastFullSync()
     for name, data in pairs(UnchainedHitListDB.list) do
         local safeReason = (data.reason or ""):gsub("[|;]", "/")
         local safeBy = (data.by or "?"):gsub("[|;]", "")
-        local entry = string.format("A|%s|%s|%s|%d", name, safeReason, safeBy, data.ts or 0)
+        local safeZone = (data.zone or ""):gsub("[|;]", "/")
+        local safeClass = (data.class or ""):gsub("[|;]", "")
+        local entry = string.format("A|%s|%s|%s|%d|%d|%s|%s",
+            name,
+            safeReason,
+            safeBy,
+            data.ts or 0,
+            data.lastSeen or 0,
+            safeZone,
+            safeClass
+        )
 
         if #buffer + #entry + 1 > 220 then
             table.insert(queue, buffer)
@@ -259,13 +319,29 @@ local function BroadcastFullSync()
     end
 end
 
--- Einheit prüfen und Alarm auslösen
+local function UpdateSightingInfo(name, unit)
+    local entry = UnchainedHitListDB.list[name]
+    if not entry then return end
+
+    local now = time()
+    local zone = GetZoneText() or entry.zone or ""
+    local _, classFile = UnitClass(unit)
+
+    entry.lastSeen = now
+    if zone ~= "" then entry.zone = zone end
+    if classFile and classFile ~= "" then entry.class = classFile end
+
+    if RefreshListUI then RefreshListUI() end
+end
+
 local function CheckUnit(unit)
     if not UnitExists(unit) or not UnitIsPlayer(unit) then return end
     if UnitIsFriend("player", unit) then return end
 
     local name = NormalizeName(UnitName(unit))
     if not name or not UnchainedHitListDB.list[name] then return end
+
+    UpdateSightingInfo(name, unit)
 
     local now = GetTime()
     if lastAlert[name] and (now - lastAlert[name]) < ALERT_COOLDOWN then
@@ -274,21 +350,21 @@ local function CheckUnit(unit)
     lastAlert[name] = now
 
     local info = UnchainedHitListDB.list[name]
-    local warningText = string.format("HIT LIST: %s (%s)", name:upper(), info.reason)
+    local warningText = string.format("HIT LIST: %s (%s)", name, info.reason)
 
     RaidNotice_AddMessage(RaidWarningFrame, warningText, ChatTypeInfo["RAID_WARNING"])
     PlaySound(SOUNDKIT.RAID_WARNING, "Master")
-    Print(string.format("|cffff0000ALARM!|r %s gesichtet! Grund: |cffffcc00%s|r (von %s)", name, info.reason, info.by))
+    Print(string.format("|cffff0000ALARM!|r %s gesichtet! Grund: |cffffcc00%s|r", ColorizeName(name, info.class), info.reason))
 end
 
 -- ============================================================================
--- HAUPTFENSTER (UI)
+-- HAUPTFENSTER (KLASSISCHES KOS-LAYOUT)
 -- ============================================================================
 local function CreateMainWindow()
     if mainWindow then return mainWindow end
 
-    local f = CreateFrame("Frame", "UnchainedHitListMainFrame", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(440, 420)
+    local f = CreateFrame("Frame", "UnchainedHitListMainFrame", UIParent, "BackdropTemplate")
+    f:SetSize(740, 470)
     f:SetPoint("CENTER")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -300,151 +376,214 @@ local function CreateMainWindow()
 
     tinsert(UISpecialFrames, "UnchainedHitListMainFrame")
 
-    f.TitleText:SetText("Unchained Hit List")
+    f:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Gold-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+    })
 
-    local nameLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    nameLabel:SetPoint("TOPLEFT", 18, -34)
-    nameLabel:SetText("Spielername:")
+    -- Totenkopf-Emblem oben links
+    local emblemFrame = CreateFrame("Frame", nil, f)
+    emblemFrame:SetSize(64, 64)
+    emblemFrame:SetPoint("TOPLEFT", -10, 10)
+    emblemFrame:SetFrameLevel(f:GetFrameLevel() + 4)
+
+    local skullIcon = emblemFrame:CreateTexture(nil, "ARTWORK")
+    skullIcon:SetSize(38, 38)
+    skullIcon:SetPoint("CENTER", 0, 0)
+    skullIcon:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
+
+    local wreath = emblemFrame:CreateTexture(nil, "OVERLAY")
+    wreath:SetSize(64, 64)
+    wreath:SetPoint("CENTER", 0, 0)
+    wreath:SetTexture("Interface\\AchievementFrame\\UI-Achievement-IconFrame")
+
+    -- Titel oben mittig
+    local titleText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    titleText:SetPoint("TOP", 0, -16)
+    titleText:SetFont(titleText:GetFont(), 18, "OUTLINE")
+    titleText:SetTextColor(1, 0.82, 0)
+    titleText:SetText("Unchained Hit List")
+
+    -- Schließen-Button oben rechts
+    local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    closeBtn:SetPoint("TOPRIGHT", -4, -4)
+    closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+    -- Kopfzeile: Name-Eingabe + Add / Share / Remove
+    local nameLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    nameLabel:SetPoint("TOPLEFT", 58, -50)
+    nameLabel:SetText("Name")
+    nameLabel:SetTextColor(1, 0.82, 0)
 
     local nameBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-    nameBox:SetSize(130, 22)
-    nameBox:SetPoint("TOPLEFT", 20, -48)
+    nameBox:SetSize(175, 22)
+    nameBox:SetPoint("LEFT", nameLabel, "RIGHT", 10, 0)
     nameBox:SetAutoFocus(false)
+    nameBox:SetFontObject("ChatFontNormal")
 
-    local reasonLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    reasonLabel:SetPoint("TOPLEFT", 162, -34)
-    reasonLabel:SetText("Grund:")
+    local selectedName = nil
 
-    local reasonBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-    reasonBox:SetSize(252, 22)
-    reasonBox:SetPoint("TOPLEFT", 164, -48)
-    reasonBox:SetAutoFocus(false)
+    local function MakeActionButton(text, xOffset, onClick)
+        local btn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        btn:SetSize(112, 24)
+        btn:SetPoint("TOPLEFT", xOffset, -48)
+        btn:SetText(text)
+        btn:SetScript("OnClick", onClick)
+        return btn
+    end
 
-    local addBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    addBtn:SetSize(130, 24)
-    addBtn:SetPoint("TOPLEFT", 16, -76)
-    addBtn:SetText("Hinzufügen")
-    addBtn:SetScript("OnClick", function()
-        local n = nameBox:GetText()
-        local r = reasonBox:GetText()
-        if n and strtrim(n) ~= "" then
-            AddTargetToHitList(n, r)
+    local addBtn = MakeActionButton("Add", 325, function()
+        local raw = strtrim(nameBox:GetText() or "")
+        if raw ~= "" then
+            AddTargetToHitList(raw, "KoS")
+            selectedName = NormalizeName(raw)
             nameBox:SetText("")
-            reasonBox:SetText("")
             nameBox:ClearFocus()
-            reasonBox:ClearFocus()
+        elseif UnitExists("target") and UnitIsPlayer("target") and not UnitIsFriend("player", "target") then
+            AddCurrentTarget("KoS", "KoS")
+            selectedName = NormalizeName(UnitName("target"))
         else
-            Print("Bitte zuerst einen Spielernamen eingeben.")
+            Print("Namen eingeben oder feindlichen Spieler anvisieren.")
+        end
+    end)
+
+    MakeActionButton("Share", 447, function()
+        BroadcastFullSync()
+        SendSyncMessage("REQ")
+        Print("Liste mit der Gilde synchronisiert.")
+    end)
+
+    MakeActionButton("Remove", 569, function()
+        local raw = strtrim(nameBox:GetText() or "")
+        local targetToRemove = (raw ~= "" and raw) or selectedName
+        if targetToRemove then
+            RemoveTargetFromHitList(targetToRemove)
+            if NormalizeName(targetToRemove) == selectedName then
+                selectedName = nil
+            end
+            nameBox:SetText("")
+            nameBox:ClearFocus()
+        else
+            Print("Eintrag auswählen oder Namen in das Feld 'Name' eintippen.")
         end
     end)
 
     nameBox:SetScript("OnEnterPressed", function() addBtn:Click() end)
-    reasonBox:SetScript("OnEnterPressed", function() addBtn:Click() end)
 
-    local targetBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    targetBtn:SetSize(150, 24)
-    targetBtn:SetPoint("LEFT", addBtn, "RIGHT", 8, 0)
-    targetBtn:SetText("Ziel übernehmen")
-    targetBtn:SetScript("OnClick", function()
-        AddCurrentTarget(reasonBox:GetText(), "Per Button auf Ziel markiert")
-        reasonBox:SetText("")
-        reasonBox:ClearFocus()
-    end)
+    -- Tabellen-Kopfzeilen (Name | Type | Last seen | Zone | Notes)
+    local headerBar = CreateFrame("Frame", nil, f)
+    headerBar:SetSize(704, 24)
+    headerBar:SetPoint("TOPLEFT", 18, -84)
 
-    local syncBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    syncBtn:SetSize(116, 24)
-    syncBtn:SetPoint("LEFT", targetBtn, "RIGHT", 8, 0)
-    syncBtn:SetText("Gilden-Sync")
-    syncBtn:SetScript("OnClick", function()
-        BroadcastFullSync()
-        SendSyncMessage("REQ")
-        Print("Synchronisation an die Gilde gesendet.")
-    end)
+    local function AddColHeader(label, x, width, align)
+        local fs = headerBar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        fs:SetPoint("LEFT", x, 0)
+        fs:SetWidth(width)
+        fs:SetJustifyH(align or "LEFT")
+        fs:SetTextColor(1, 0.82, 0)
+        fs:SetText(label)
+        return fs
+    end
 
-    local scrollFrame = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
-    scrollFrame:SetPoint("TOPLEFT", 16, -110)
-    scrollFrame:SetPoint("BOTTOMRIGHT", -36, 44)
+    AddColHeader("Name", 8, 210, "LEFT")
+    AddColHeader("Type", 222, 65, "LEFT")
+    AddColHeader("Last seen", 292, 145, "LEFT")
+    AddColHeader("Zone", 442, 185, "LEFT")
+    AddColHeader("Notes", 632, 65, "CENTER")
+
+    -- Hauptbereich (Players / Guilds / Stats / Honor / Options)
+    local currentTab = "Players"
+    local tabPanels = {}
+    local tabButtons = {}
+
+    local playersPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    playersPanel:SetSize(704, 316)
+    playersPanel:SetPoint("TOPLEFT", 18, -110)
+    playersPanel:SetBackdrop({
+        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        tile = true,
+        tileSize = 16,
+        edgeSize = 12,
+        insets = { left = 4, right = 4, top = 4, bottom = 4 },
+    })
+    playersPanel:SetBackdropColor(0.05, 0.05, 0.06, 0.78)
+    playersPanel:SetBackdropBorderColor(0.45, 0.45, 0.45, 0.8)
+    tabPanels["Players"] = playersPanel
+
+    local scrollFrame = CreateFrame("ScrollFrame", nil, playersPanel, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", 6, -6)
+    scrollFrame:SetPoint("BOTTOMRIGHT", -26, 6)
 
     local content = CreateFrame("Frame", nil, scrollFrame)
-    content:SetSize(380, 250)
+    content:SetSize(666, 300)
     scrollFrame:SetScrollChild(content)
 
     local rowPool = {}
 
-    RefreshListUI = function()
-        if not f:IsShown() then return end
+    local function CreateInfoPanel(tabName, title)
+        local panel = CreateFrame("Frame", nil, f, "BackdropTemplate")
+        panel:SetSize(704, 316)
+        panel:SetPoint("TOPLEFT", 18, -110)
+        panel:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = true,
+            tileSize = 16,
+            edgeSize = 12,
+            insets = { left = 4, right = 4, top = 4, bottom = 4 },
+        })
+        panel:SetBackdropColor(0.05, 0.05, 0.06, 0.78)
+        panel:SetBackdropBorderColor(0.45, 0.45, 0.45, 0.8)
+        panel:Hide()
 
-        for _, row in ipairs(rowPool) do
-            row:Hide()
-        end
+        panel.heading = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        panel.heading:SetPoint("TOPLEFT", 18, -18)
+        panel.heading:SetText(title)
 
-        local sortedNames = {}
-        for name in pairs(UnchainedHitListDB.list) do
-            table.insert(sortedNames, name)
-        end
-        table.sort(sortedNames)
+        panel.body = panel:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
+        panel.body:SetPoint("TOPLEFT", 18, -48)
+        panel.body:SetWidth(665)
+        panel.body:SetJustifyH("LEFT")
+        panel.body:SetJustifyV("TOP")
 
-        local yOffset = 0
-        for idx, name in ipairs(sortedNames) do
-            local info = UnchainedHitListDB.list[name]
-            local row = rowPool[idx]
-
-            if not row then
-                row = CreateFrame("Frame", nil, content)
-                row:SetSize(380, 26)
-
-                row.bg = row:CreateTexture(nil, "BACKGROUND")
-                row.bg:SetAllPoints()
-                row.bg:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.06 or 0.02)
-
-                row.delBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
-                row.delBtn:SetSize(24, 20)
-                row.delBtn:SetPoint("RIGHT", -4, 0)
-                row.delBtn:SetText("X")
-
-                row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-                row.text:SetPoint("LEFT", 6, 0)
-                row.text:SetPoint("RIGHT", row.delBtn, "LEFT", -6, 0)
-                row.text:SetJustifyH("LEFT")
-
-                rowPool[idx] = row
-            end
-
-            row:SetPoint("TOPLEFT", 0, -yOffset)
-            row.text:SetText(string.format("|cffffcc00%s|r - %s |cff888888(von %s)|r", name, info.reason, info.by))
-            row.delBtn:SetScript("OnClick", function()
-                RemoveTargetFromHitList(name)
-            end)
-            row:Show()
-
-            yOffset = yOffset + 28
-        end
-
-        content:SetHeight(math.max(yOffset, 250))
+        tabPanels[tabName] = panel
+        return panel
     end
 
-    local chatListBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    chatListBtn:SetSize(120, 24)
-    chatListBtn:SetPoint("BOTTOMLEFT", 16, 12)
-    chatListBtn:SetText("In Chat posten")
-    chatListBtn:SetScript("OnClick", function()
-        SlashCmdList["UNCHAINEDHITLIST"]("list")
+    local guildPanel = CreateInfoPanel("Guilds", "Gilden-Synchronisation (Unchained)")
+    local statsPanel = CreateInfoPanel("Stats", "Statistik")
+    local honorPanel = CreateInfoPanel("Honor", "Letzte Sichtungen")
+    local optionsPanel = CreateInfoPanel("Options", "Optionen")
+
+    local optDebugBtn = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
+    optDebugBtn:SetSize(160, 24)
+    optDebugBtn:SetPoint("TOPLEFT", 18, -115)
+    optDebugBtn:SetText("Debug-Log: AUS")
+    optDebugBtn:SetScript("OnClick", function(self)
+        debugMode = not debugMode
+        self:SetText("Debug-Log: " .. (debugMode and "AN" or "AUS"))
     end)
 
-    local clearBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    clearBtn:SetSize(120, 24)
-    clearBtn:SetPoint("LEFT", chatListBtn, "RIGHT", 8, 0)
-    clearBtn:SetText("Liste leeren")
-    clearBtn:SetScript("OnClick", function()
+    local optClearBtn = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
+    optClearBtn:SetSize(160, 24)
+    optClearBtn:SetPoint("LEFT", optDebugBtn, "RIGHT", 12, 0)
+    optClearBtn:SetText("Lokale Liste leeren")
+    optClearBtn:SetScript("OnClick", function()
         StaticPopupDialogs["UHL_CONFIRM_CLEAR"] = {
-            text = "Möchtest du deine lokale Unchained Hit List wirklich komplett leeren?",
+            text = "Nur deine lokale Hit List komplett leeren?",
             button1 = "Ja, leeren",
             button2 = "Abbrechen",
             OnAccept = function()
                 UnchainedHitListDB.list = {}
                 UnchainedHitListDB.removed = {}
-                Print("Lokale Datenbank komplett geleert.")
-                RefreshListUI()
+                selectedName = nil
+                Print("Lokale Liste geleert.")
+                if RefreshListUI then RefreshListUI() end
             end,
             timeout = 0,
             whileDead = true,
@@ -453,15 +592,261 @@ local function CreateMainWindow()
         StaticPopup_Show("UHL_CONFIRM_CLEAR")
     end)
 
-    local debugBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    debugBtn:SetSize(110, 24)
-    debugBtn:SetPoint("LEFT", clearBtn, "RIGHT", 8, 0)
-    debugBtn:SetText("Debug: AUS")
-    debugBtn:SetScript("OnClick", function(self)
-        debugMode = not debugMode
-        self:SetText("Debug: " .. (debugMode and "AN" or "AUS"))
-        Print("Debug-Modus: " .. (debugMode and "|cff00ff00AN|r" or "|cffff0000AUS|r"))
+    StaticPopupDialogs["UHL_EDIT_NOTE"] = {
+        text = "Notiz für %s eingeben:",
+        button1 = "Speichern",
+        button2 = "Abbrechen",
+        hasEditBox = true,
+        OnShow = function(self, data)
+            local entry = data and UnchainedHitListDB.list[data]
+            self.editBox:SetText((entry and entry.reason) or "")
+            self.editBox:SetFocus()
+        end,
+        OnAccept = function(self, data)
+            local text = strtrim(self.editBox:GetText() or "")
+            if data and UnchainedHitListDB.list[data] then
+                AddTargetToHitList(data, text ~= "" and text or "KoS")
+            end
+        end,
+        EditBoxOnEnterPressed = function(self, data)
+            local text = strtrim(self:GetText() or "")
+            if data and UnchainedHitListDB.list[data] then
+                AddTargetToHitList(data, text ~= "" and text or "KoS")
+            end
+            self:GetParent():Hide()
+        end,
+        timeout = 0,
+        whileDead = true,
+        hideOnEscape = true,
+    }
+
+    local function RefreshSubPanels()
+        local total = 0
+        local seenCount = 0
+        local contributors = {}
+        local recentList = {}
+
+        for name, info in pairs(UnchainedHitListDB.list) do
+            total = total + 1
+            if (info.lastSeen or 0) > 0 then
+                seenCount = seenCount + 1
+                table.insert(recentList, { name = name, info = info })
+            end
+            if info.by and info.by ~= "?" then
+                contributors[info.by] = (contributors[info.by] or 0) + 1
+            end
+        end
+
+        table.sort(recentList, function(a, b)
+            return (a.info.lastSeen or 0) > (b.info.lastSeen or 0)
+        end)
+
+        local contribNames = {}
+        for k in pairs(contributors) do table.insert(contribNames, k) end
+        table.sort(contribNames)
+
+        guildPanel.body:SetText(string.format(
+            "Gildenstatus: %s\nSync-Kanal: Gilde (automatisch beim Login & in Echtzeit)\nAktive Einträge: %d\nBeteiligte Gildenmitglieder: %s",
+            IsInGuild() and "|cff00ff00Verbunden|r" or "|cffff6666Keine Gilde|r",
+            total,
+            (#contribNames > 0) and table.concat(contribNames, ", ") or "-"
+        ))
+
+        statsPanel.body:SetText(string.format(
+            "Einträge insgesamt: %d\nDavon bereits gesichtet: %d\nNoch nie gesichtet: %d",
+            total,
+            seenCount,
+            total - seenCount
+        ))
+
+        local lines = {}
+        for i = 1, math.min(10, #recentList) do
+            local item = recentList[i]
+            table.insert(lines, string.format("%s — %s (%s)",
+                FormatLastSeen(item.info.lastSeen),
+                ColorizeName(item.name, item.info.class),
+                (item.info.zone ~= "" and item.info.zone or "-")
+            ))
+        end
+        honorPanel.body:SetText(#lines > 0 and table.concat(lines, "\n") or "Noch keine Sichtungen protokolliert.")
+
+        optionsPanel.body:SetText("Schnell-Befehle: /uhlt [Grund], /uhl add <Name> <Grund>, /uhl remove <Name>, /uhl list, /uhl sync")
+        optDebugBtn:SetText("Debug-Log: " .. (debugMode and "AN" or "AUS"))
+    end
+
+    RefreshListUI = function()
+        if not f:IsShown() then return end
+
+        for name, panel in pairs(tabPanels) do
+            panel:SetShown(name == currentTab)
+        end
+        for name, tabBtn in pairs(tabButtons) do
+            if name == currentTab then
+                tabBtn:LockHighlight()
+            else
+                tabBtn:UnlockHighlight()
+            end
+        end
+
+        RefreshSubPanels()
+
+        if currentTab ~= "Players" then return end
+
+        for _, row in ipairs(rowPool) do
+            row:Hide()
+        end
+
+        local filterText = strtrim(nameBox:GetText() or "")
+        local sortedEntries = {}
+        for name, info in pairs(UnchainedHitListDB.list) do
+            if filterText == "" or name:find(filterText, 1, true) then
+                table.insert(sortedEntries, { name = name, info = info })
+            end
+        end
+
+        table.sort(sortedEntries, function(a, b)
+            local aSeen = a.info.lastSeen or 0
+            local bSeen = b.info.lastSeen or 0
+            if aSeen ~= bSeen then
+                return aSeen > bSeen
+            end
+            return a.name < b.name
+        end)
+
+        local yOffset = 0
+        for idx, item in ipairs(sortedEntries) do
+            local name = item.name
+            local info = item.info
+            local row = rowPool[idx]
+
+            if not row then
+                row = CreateFrame("Button", nil, content)
+                row:SetSize(666, 22)
+
+                row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
+                row.highlight:SetAllPoints()
+                row.highlight:SetColorTexture(1, 1, 1, 0.10)
+
+                row.selectedTex = row:CreateTexture(nil, "BACKGROUND")
+                row.selectedTex:SetAllPoints()
+                row.selectedTex:SetColorTexture(1, 0.82, 0, 0.16)
+                row.selectedTex:Hide()
+
+                row.stripeTex = row:CreateTexture(nil, "BACKGROUND")
+                row.stripeTex:SetAllPoints()
+                row.stripeTex:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.05 or 0.015)
+
+                row.icon = row:CreateTexture(nil, "ARTWORK")
+                row.icon:SetSize(16, 16)
+                row.icon:SetPoint("LEFT", 6, 0)
+
+                row.nameText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
+                row.nameText:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
+                row.nameText:SetWidth(188)
+                row.nameText:SetJustifyH("LEFT")
+
+                row.typeText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
+                row.typeText:SetPoint("LEFT", 214, 0)
+                row.typeText:SetWidth(60)
+                row.typeText:SetJustifyH("LEFT")
+                row.typeText:SetTextColor(1, 0.82, 0)
+
+                row.seenText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
+                row.seenText:SetPoint("LEFT", 284, 0)
+                row.seenText:SetWidth(145)
+                row.seenText:SetJustifyH("LEFT")
+                row.seenText:SetTextColor(0.9, 0.9, 0.9)
+
+                row.zoneText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
+                row.zoneText:SetPoint("LEFT", 434, 0)
+                row.zoneText:SetWidth(180)
+                row.zoneText:SetJustifyH("LEFT")
+                row.zoneText:SetTextColor(0.9, 0.9, 0.9)
+
+                row.noteBtn = CreateFrame("Button", nil, row)
+                row.noteBtn:SetSize(18, 18)
+                row.noteBtn:SetPoint("LEFT", 632, 0)
+
+                row.noteIcon = row.noteBtn:CreateTexture(nil, "ARTWORK")
+                row.noteIcon:SetAllPoints()
+                row.noteIcon:SetTexture("Interface\\Buttons\\UI-GuildButton-PublicNote-Up")
+
+                rowPool[idx] = row
+            end
+
+            row:SetPoint("TOPLEFT", 0, -yOffset)
+            row.selectedTex:SetShown(name == selectedName)
+
+            if info.class and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[info.class] then
+                row.icon:SetTexture("Interface\\Glues\\CharacterCreate\\UI-CharacterCreate-Classes")
+                row.icon:SetTexCoord(unpack(CLASS_ICON_TCOORDS[info.class]))
+            else
+                row.icon:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
+                row.icon:SetTexCoord(0, 1, 0, 1)
+            end
+
+            row.nameText:SetText(ColorizeName(name, info.class))
+            row.typeText:SetText(info.type or "KoS")
+            row.seenText:SetText(FormatLastSeen(info.lastSeen))
+            row.zoneText:SetText((info.zone and info.zone ~= "") and info.zone or "-")
+
+            row.noteBtn:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine(name, 1, 0.82, 0)
+                GameTooltip:AddLine("Grund / Notiz: " .. (info.reason or "-"), 1, 1, 1, true)
+                if info.by and info.by ~= "?" then
+                    GameTooltip:AddLine("Eingetragen von: " .. info.by, 0.7, 0.7, 0.7)
+                end
+                GameTooltip:AddLine("Klicken zum Bearbeiten", 0.5, 0.8, 1)
+                GameTooltip:Show()
+            end)
+            row.noteBtn:SetScript("OnLeave", function()
+                GameTooltip:Hide()
+            end)
+            row.noteBtn:SetScript("OnClick", function()
+                selectedName = name
+                StaticPopup_Show("UHL_EDIT_NOTE", name, nil, name)
+            end)
+
+            row:SetScript("OnClick", function(_, button)
+                if button == "RightButton" then
+                    RemoveTargetFromHitList(name)
+                else
+                    selectedName = name
+                    nameBox:SetText(name)
+                    RefreshListUI()
+                end
+            end)
+            row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+
+            row:Show()
+            yOffset = yOffset + 23
+        end
+
+        content:SetHeight(math.max(yOffset, 300))
+    end
+
+    nameBox:SetScript("OnTextChanged", function(_, userInput)
+        if userInput and currentTab == "Players" and f:IsShown() then
+            RefreshListUI()
+        end
     end)
+
+    -- Untere Reiterleiste (Players | Guilds | Stats | Honor | Options)
+    local tabNames = { "Players", "Guilds", "Stats", "Honor", "Options" }
+    local tabX = 18
+    for _, tName in ipairs(tabNames) do
+        local tBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        tBtn:SetSize(136, 26)
+        tBtn:SetPoint("BOTTOMLEFT", tabX, 14)
+        tBtn:SetText(tName)
+        tBtn:SetScript("OnClick", function()
+            currentTab = tName
+            RefreshListUI()
+        end)
+        tabButtons[tName] = tBtn
+        tabX = tabX + 141
+    end
 
     f:SetScript("OnShow", RefreshListUI)
     mainWindow = f
@@ -478,21 +863,24 @@ function UHL_ToggleMainWindow()
 end
 
 -- ============================================================================
--- RECHTSKLICK-MENÜ (UNIT POPUP)
+-- RECHTSKLICK-MENÜ
 -- ============================================================================
 local function SetupUnitPopup()
     if Menu and Menu.ModifyMenu then
-        local function AddMenuOption(owner, rootDescription, contextData)
+        local function AddMenuOption(_, rootDescription, contextData)
             local name = contextData and contextData.name
-            if not name then
-                local unit = contextData and contextData.unit
-                if unit and UnitExists(unit) and UnitIsPlayer(unit) and not UnitIsFriend("player", unit) then
-                    name = UnitName(unit)
-                end
+            local unit = contextData and contextData.unit
+            if not name and unit and UnitExists(unit) and UnitIsPlayer(unit) and not UnitIsFriend("player", unit) then
+                name = UnitName(unit)
             end
             if name and NormalizeName(name) ~= NormalizeName(UnitName("player")) then
                 rootDescription:CreateButton("|cffff3333Auf Unchained Hit List setzen|r", function()
-                    AddTargetToHitList(name, "Per Rechtsklick-Menü markiert")
+                    local classFile, zoneText
+                    if unit and UnitExists(unit) and UnitIsPlayer(unit) then
+                        _, classFile = UnitClass(unit)
+                        zoneText = GetZoneText() or ""
+                    end
+                    AddTargetToHitList(name, "KoS", classFile, zoneText, time())
                 end)
             end
         end
@@ -526,9 +914,7 @@ local function CreateMinimapButton()
     local function UpdatePosition()
         local angle = math.rad(UnchainedHitListDB.minimapAngle or 220)
         local radius = 80
-        local x = math.cos(angle) * radius
-        local y = math.sin(angle) * radius
-        btn:SetPoint("CENTER", Minimap, "CENTER", x, y)
+        btn:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
     end
 
     btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
@@ -540,8 +926,7 @@ local function CreateMinimapButton()
             local cx, cy = GetCursorPosition()
             local scale = Minimap:GetEffectiveScale()
             cx, cy = cx / scale, cy / scale
-            local angle = math.deg(math.atan2(cy - my, cx - mx))
-            UnchainedHitListDB.minimapAngle = angle
+            UnchainedHitListDB.minimapAngle = math.deg(math.atan2(cy - my, cx - mx))
             btn:ClearAllPoints()
             UpdatePosition()
         end)
@@ -555,7 +940,7 @@ local function CreateMinimapButton()
         if button == "LeftButton" then
             UHL_ToggleMainWindow()
         elseif button == "RightButton" then
-            AddCurrentTarget(nil, "Per Minimap-Klick hinzugefügt")
+            AddCurrentTarget("KoS", "KoS")
         end
     end)
 
@@ -595,11 +980,19 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         SetupUnitPopup()
 
     elseif event == "PLAYER_ENTERING_WORLD" then
-        C_Timer.After(5, function()
-            if IsInGuild() then
-                SendSyncMessage("REQ")
-            end
-        end)
+        if IsInGuild() and not ownLoginSyncPending then
+            ownLoginSyncPending = true
+            loginSyncStats.added = 0
+            loginSyncStats.removed = 0
+            loginSyncStats.anyPacket = false
+            ownLoginSyncTimer = C_Timer.NewTimer(1.5, EmitOwnLoginSummary)
+
+            C_Timer.After(4, function()
+                if IsInGuild() then
+                    SendSyncMessage("REQ")
+                end
+            end)
+        end
 
     elseif event == "CHAT_MSG_ADDON" then
         local prefix, message, channel, sender = arg1, arg2, arg3, arg4
@@ -620,20 +1013,20 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         elseif message:sub(1, 5) == "BULK:" then
             local body = message:sub(6)
             for chunk in string.gmatch(body, "[^;]+") do
-                local cmd, p1, p2, p3, p4 = strsplit("|", chunk)
+                local cmd, p1, p2, p3, p4, p5, p6, p7 = strsplit("|", chunk)
                 if cmd == "A" then
-                    ApplyAdd(p1, p2, p3, p4, senderName)
+                    ApplyAdd(p1, p2, p3, p4, p5, p6, p7)
                 elseif cmd == "D" then
-                    ApplyRemove(p1, p2, senderName)
+                    ApplyRemove(p1, p2)
                 end
             end
 
         else
-            local cmd, p1, p2, p3, p4 = strsplit("|", message)
-            if cmd == "ADD" then
-                ApplyAdd(p1, p2, p3, p4, senderName)
-            elseif cmd == "DEL" then
-                ApplyRemove(p1, p2, senderName)
+            local cmd, p1, p2, p3, p4, p5, p6, p7 = strsplit("|", message)
+            if cmd == "ADD" or cmd == "A" then
+                ApplyAdd(p1, p2, p3, p4, p5, p6, p7)
+            elseif cmd == "DEL" or cmd == "D" then
+                ApplyRemove(p1, p2)
             end
         end
 
@@ -648,14 +1041,12 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     end
 end)
 
--- Schneller Ziel-Befehl: /uhlt [optionaler Grund]
 SLASH_UNCHAINEDHITLIST_TARGET1 = "/uhlt"
 SlashCmdList["UNCHAINEDHITLIST_TARGET"] = function(input)
     local reason = strtrim(input or "")
-    AddCurrentTarget(reason ~= "" and reason or nil, "Per /uhlt markiert")
+    AddCurrentTarget(reason ~= "" and reason or nil, "KoS")
 end
 
--- Hauptbefehl: /uhl
 SLASH_UNCHAINEDHITLIST1 = "/uhl"
 SlashCmdList["UNCHAINEDHITLIST"] = function(input)
     local cmd, rest = strsplit(" ", strtrim(input), 2)
@@ -666,14 +1057,14 @@ SlashCmdList["UNCHAINEDHITLIST"] = function(input)
 
     elseif cmd == "add" then
         if not rest or rest == "" then
-            Print("Nutzung: /uhl add Spielername Grund")
+            Print("Nutzung: /uhl add Spielername [Grund]")
             return
         end
         local name, reason = strsplit(" ", strtrim(rest), 2)
         AddTargetToHitList(name, reason)
 
     elseif cmd == "target" or cmd == "t" then
-        AddCurrentTarget(rest, "Per /uhl target markiert")
+        AddCurrentTarget(rest, "KoS")
 
     elseif cmd == "remove" or cmd == "del" then
         if not rest or rest == "" then
@@ -687,7 +1078,11 @@ SlashCmdList["UNCHAINEDHITLIST"] = function(input)
         local count = 0
         for name, info in pairs(UnchainedHitListDB.list) do
             count = count + 1
-            DEFAULT_CHAT_FRAME:AddMessage(string.format(" - |cffffcc00%s|r: %s |cff888888(von %s)|r", name, info.reason, info.by))
+            DEFAULT_CHAT_FRAME:AddMessage(string.format(" - %s [%s]: %s",
+                ColorizeName(name, info.class),
+                FormatLastSeen(info.lastSeen),
+                info.reason or "KoS"
+            ))
         end
         if count == 0 then
             DEFAULT_CHAT_FRAME:AddMessage(" (Liste ist leer)")
@@ -710,14 +1105,13 @@ SlashCmdList["UNCHAINEDHITLIST"] = function(input)
 
     else
         Print("Befehle:")
-        DEFAULT_CHAT_FRAME:AddMessage(" /uhlt [Grund] - Aktuelles Ziel blitzschnell hinzufügen")
         DEFAULT_CHAT_FRAME:AddMessage(" /uhl - Öffnet das Hit-List-Fenster")
-        DEFAULT_CHAT_FRAME:AddMessage(" /uhl add <Name> <Grund> - Spieler hinzufügen")
-        DEFAULT_CHAT_FRAME:AddMessage(" /uhl target <Grund> - Aktuelles Ziel hinzufügen")
+        DEFAULT_CHAT_FRAME:AddMessage(" /uhlt [Grund] - Aktuelles Ziel hinzufügen")
+        DEFAULT_CHAT_FRAME:AddMessage(" /uhl add <Name> [Grund] - Spieler hinzufügen")
         DEFAULT_CHAT_FRAME:AddMessage(" /uhl remove <Name> - Spieler entfernen")
         DEFAULT_CHAT_FRAME:AddMessage(" /uhl list - Liste im Chat anzeigen")
         DEFAULT_CHAT_FRAME:AddMessage(" /uhl sync - Manuellen Gilden-Abgleich anstoßen")
         DEFAULT_CHAT_FRAME:AddMessage(" /uhl clear - Lokale Liste komplett leeren")
-        DEFAULT_CHAT_FRAME:AddMessage(" /uhl debug - Sync-Meldungen im Chat anzeigen")
+        DEFAULT_CHAT_FRAME:AddMessage(" /uhl debug - Sync-Meldungen ein/aus")
     end
 end
