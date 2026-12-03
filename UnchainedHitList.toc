@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Unchained Hit List
+## Notes: Gildenintern geteilte Hit-List für Unchained in WoW: Forever
+## Author: Nunz
+## Version: 1.3.0
+## SavedVariables: UnchainedHitListDB
+
+UnchainedHitList.lua
