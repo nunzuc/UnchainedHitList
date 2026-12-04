@@ -1,5 +1,6 @@
 local ADDON_NAME = "UnchainedHitList"
 local PREFIX = "UHL_V1"
+local CUSTOM_ICON_PATH = "Interface\\AddOns\\UnchainedHitList\\UHLIcon"
 
 if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
@@ -20,7 +21,29 @@ local RefreshListUI
 -- Nur beim eigenen Login genau eine zusammenfassende Chat-Meldung ausgeben
 local ownLoginSyncPending = false
 local ownLoginSyncTimer = nil
-local loginSyncStats = { added = 0, removed = 0, anyPacket = false }
+local loginSyncStats = { added = 0, removed = 0 }
+
+local CLASS_ORDER = {
+    "", "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST",
+    "SHAMAN", "MAGE", "WARLOCK", "DRUID", "DEATHKNIGHT", "MONK", "DEMONHUNTER", "EVOKER"
+}
+
+local CLASS_LABELS = {
+    [""] = "Klasse: Auto",
+    WARRIOR = "Krieger",
+    PALADIN = "Paladin",
+    HUNTER = "Jäger",
+    ROGUE = "Schurke",
+    PRIEST = "Priester",
+    SHAMAN = "Schamane",
+    MAGE = "Magier",
+    WARLOCK = "Hexenmeister",
+    DRUID = "Druide",
+    DEATHKNIGHT = "Todesritter",
+    MONK = "Mönch",
+    DEMONHUNTER = "Dämonenjäger",
+    EVOKER = "Rufer",
+}
 
 local CLASS_COLORS = {
     WARRIOR = "C79C6E",
@@ -38,13 +61,90 @@ local CLASS_COLORS = {
     EVOKER = "33937F",
 }
 
--- UTF-8 sicher behandeln: Realm-Suffix abtrennen, Kyrillisch & Akzente erhalten
+local function EnsureDB()
+    if type(UnchainedHitListDB) ~= "table" then
+        UnchainedHitListDB = {}
+    end
+    if type(UnchainedHitListDB.list) ~= "table" then
+        UnchainedHitListDB.list = {}
+    end
+    if type(UnchainedHitListDB.removed) ~= "table" then
+        UnchainedHitListDB.removed = {}
+    end
+    if type(UnchainedHitListDB.minimapAngle) ~= "number" then
+        UnchainedHitListDB.minimapAngle = 220
+    end
+end
+
+local function ApplyAddonIcon(textureWidget, fallbackTexture)
+    if not textureWidget then return end
+    textureWidget:SetTexture(CUSTOM_ICON_PATH)
+    if not textureWidget:GetTexture() then
+        textureWidget:SetTexture(fallbackTexture or "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
+    end
+end
+
+local function GetClassHex(classFile)
+    if classFile and classFile ~= "" then
+        if RAID_CLASS_COLORS and RAID_CLASS_COLORS[classFile] and RAID_CLASS_COLORS[classFile].colorStr then
+            return RAID_CLASS_COLORS[classFile].colorStr:sub(3)
+        end
+        if CLASS_COLORS[classFile] then
+            return CLASS_COLORS[classFile]
+        end
+    end
+    return "FFD100"
+end
+
+local function GetClassRGB(classFile)
+    if classFile and classFile ~= "" then
+        if RAID_CLASS_COLORS and RAID_CLASS_COLORS[classFile] then
+            local c = RAID_CLASS_COLORS[classFile]
+            return c.r, c.g, c.b
+        end
+        local hex = CLASS_COLORS[classFile]
+        if hex then
+            local r = tonumber(hex:sub(1, 2), 16) / 255
+            local g = tonumber(hex:sub(3, 4), 16) / 255
+            local b = tonumber(hex:sub(5, 6), 16) / 255
+            return r, g, b
+        end
+    end
+    return 1, 0.82, 0
+end
+
+local function ColorizeName(name, classFile)
+    return string.format("|cff%s%s|r", GetClassHex(classFile), name)
+end
+
+-- Realm-Suffix abtrennen, vollständigen UTF-8-Namen (inkl. Kyrillisch) erhalten
 local function NormalizeName(rawName)
-    if not rawName or rawName == "" then return nil end
-    local shortName = strsplit("-", rawName)
+    if type(rawName) ~= "string" or rawName == "" then return nil end
+    local dashPos = rawName:find("-", 1, true)
+    local shortName = dashPos and rawName:sub(1, dashPos - 1) or rawName
     shortName = strtrim(shortName)
     if shortName == "" then return nil end
     return shortName
+end
+
+local function FindMatchingDBKey(rawName)
+    EnsureDB()
+    if type(rawName) ~= "string" or rawName == "" then return nil end
+    if UnchainedHitListDB.list[rawName] ~= nil then
+        return rawName
+    end
+    local norm = NormalizeName(rawName)
+    if norm and UnchainedHitListDB.list[norm] ~= nil then
+        return norm
+    end
+    if norm then
+        for k in pairs(UnchainedHitListDB.list) do
+            if type(k) == "string" and (k == norm or NormalizeName(k) == norm) then
+                return k
+            end
+        end
+    end
+    return nil
 end
 
 local function Print(msg)
@@ -71,11 +171,6 @@ local function FormatLastSeen(ts)
     return date("%Y-%m-%d %H:%M", ts)
 end
 
-local function ColorizeName(name, classFile)
-    local hex = classFile and CLASS_COLORS[classFile] or "FFD100"
-    return string.format("|cff%s%s|r", hex, name)
-end
-
 local function EmitOwnLoginSummary()
     ownLoginSyncPending = false
     ownLoginSyncTimer = nil
@@ -96,12 +191,10 @@ local function EmitOwnLoginSummary()
 
     loginSyncStats.added = 0
     loginSyncStats.removed = 0
-    loginSyncStats.anyPacket = false
 end
 
 local function ScheduleOwnLoginSummary(deltaAdded, deltaRemoved)
     if not ownLoginSyncPending then return end
-    loginSyncStats.anyPacket = true
     loginSyncStats.added = loginSyncStats.added + (deltaAdded or 0)
     loginSyncStats.removed = loginSyncStats.removed + (deltaRemoved or 0)
 
@@ -128,32 +221,42 @@ local function SerializeEntry(name, data)
 end
 
 local function AddTargetToHitList(rawName, rawReason, classFile, zoneName, lastSeenTs)
+    EnsureDB()
     local name = NormalizeName(rawName)
     if not name then
         Print("Bitte einen gültigen Spielernamen angeben.")
         return
     end
+    if name == NormalizeName(UnitName("player")) then
+        Print("Du kannst dich nicht selbst auf die Hit List setzen.")
+        return
+    end
 
-    local prev = UnchainedHitListDB.list[name]
+    local existingKey = FindMatchingDBKey(name)
+    local prev = existingKey and UnchainedHitListDB.list[existingKey] or nil
+    local targetKey = existingKey or name
+
     local reason = (rawReason and strtrim(rawReason) ~= "") and strtrim(rawReason)
         or (prev and prev.reason)
         or "KoS"
     local now = time()
     local me = NormalizeName(UnitName("player")) or "?"
+    local resolvedClass = (classFile and classFile ~= "") and classFile or (prev and prev.class) or ""
 
+    UnchainedHitListDB.removed[targetKey] = nil
     UnchainedHitListDB.removed[name] = nil
-    UnchainedHitListDB.list[name] = {
+    UnchainedHitListDB.list[targetKey] = {
         type = "KoS",
         reason = reason,
         by = me,
         ts = now,
         lastSeen = lastSeenTs or (prev and prev.lastSeen) or 0,
         zone = (zoneName and zoneName ~= "") and zoneName or (prev and prev.zone) or "",
-        class = classFile or (prev and prev.class) or "",
+        class = resolvedClass,
     }
 
-    Print(string.format("|cffffcc00%s|r auf die Hit List gesetzt (%s).", name, reason))
-    SendSyncMessage(SerializeEntry(name, UnchainedHitListDB.list[name]))
+    Print(string.format("%s auf die Hit List gesetzt (%s).", ColorizeName(targetKey, resolvedClass), reason))
+    SendSyncMessage(SerializeEntry(targetKey, UnchainedHitListDB.list[targetKey]))
 
     if RefreshListUI then RefreshListUI() end
 end
@@ -163,8 +266,8 @@ local function AddCurrentTarget(customReason, sourceLabel)
         Print("Kein gültiger Spieler im Ziel.")
         return
     end
-    if UnitIsFriend("player", "target") then
-        Print("Verbündete Spieler können nicht hinzugefügt werden.")
+    if UnitIsUnit("player", "target") then
+        Print("Du kannst dich nicht selbst hinzufügen.")
         return
     end
 
@@ -180,23 +283,34 @@ function UHL_QuickAddTarget()
     AddCurrentTarget(nil, "Schnell-Markierung")
 end
 
+-- Nur löschen und Nachricht/Sync senden, wenn der Eintrag wirklich existiert
 local function RemoveTargetFromHitList(rawName)
-    local name = NormalizeName(rawName)
-    if not name then
-        Print("Kein Name zum Entfernen angegeben.")
-        return
+    EnsureDB()
+    local matchedKey = FindMatchingDBKey(rawName)
+    if not matchedKey then
+        return false
     end
+
+    local prev = UnchainedHitListDB.list[matchedKey]
     local now = time()
 
-    UnchainedHitListDB.list[name] = nil
-    UnchainedHitListDB.removed[name] = now
-    Print(string.format("|cff00ff00%s|r von der Hit List entfernt.", name))
-    SendSyncMessage(string.format("DEL|%s|%d", name, now))
+    UnchainedHitListDB.list[matchedKey] = nil
+    local normName = NormalizeName(matchedKey)
+    if normName and normName ~= matchedKey then
+        UnchainedHitListDB.list[normName] = nil
+        UnchainedHitListDB.removed[normName] = now
+    end
+    UnchainedHitListDB.removed[matchedKey] = now
+
+    Print(string.format("%s von der Hit List entfernt.", ColorizeName(matchedKey, prev and prev.class)))
+    SendSyncMessage(string.format("DEL|%s|%d", matchedKey, now))
 
     if RefreshListUI then RefreshListUI() end
+    return true
 end
 
 local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, classFile)
+    EnsureDB()
     name = NormalizeName(name)
     if not name then return false end
 
@@ -212,11 +326,12 @@ local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, 
         return false
     end
 
-    local existing = UnchainedHitListDB.list[name]
+    local existingKey = FindMatchingDBKey(name)
+    local existing = existingKey and UnchainedHitListDB.list[existingKey] or nil
     local isNew = (existing == nil)
+    local targetKey = existingKey or name
 
     if existing and existing.ts and existing.ts > (timestamp + 60) then
-        -- Nur neuere Sichtung/Zone übernehmen
         if lastSeenTs > (existing.lastSeen or 0) then
             existing.lastSeen = lastSeenTs
             if zoneName ~= "" then existing.zone = zoneName end
@@ -226,7 +341,7 @@ local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, 
         return false
     end
 
-    UnchainedHitListDB.list[name] = {
+    UnchainedHitListDB.list[targetKey] = {
         type = "KoS",
         reason = reason,
         by = addedBy,
@@ -235,6 +350,7 @@ local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, 
         zone = (zoneName ~= "") and zoneName or ((existing and existing.zone) or ""),
         class = (classFile ~= "") and classFile or ((existing and existing.class) or ""),
     }
+    UnchainedHitListDB.removed[targetKey] = nil
     UnchainedHitListDB.removed[name] = nil
 
     if isNew then
@@ -245,22 +361,24 @@ local function ApplyAdd(name, reason, addedBy, timestamp, lastSeenTs, zoneName, 
 end
 
 local function ApplyRemove(name, timestamp)
-    name = NormalizeName(name)
-    if not name then return false end
+    EnsureDB()
+    local matchedKey = FindMatchingDBKey(name)
+    local cleanName = matchedKey or NormalizeName(name)
+    if not cleanName then return false end
 
     timestamp = tonumber(timestamp) or time()
-    local existing = UnchainedHitListDB.list[name]
+    local existing = matchedKey and UnchainedHitListDB.list[matchedKey] or nil
     if existing and existing.ts and existing.ts > (timestamp + 60) then
         return false
     end
 
     local hadEntry = (existing ~= nil)
-    UnchainedHitListDB.list[name] = nil
-
-    local prevRemoved = UnchainedHitListDB.removed[name] or 0
-    if timestamp > prevRemoved then
-        UnchainedHitListDB.removed[name] = timestamp
+    if matchedKey then
+        UnchainedHitListDB.list[matchedKey] = nil
+        UnchainedHitListDB.removed[matchedKey] = math.max(timestamp, UnchainedHitListDB.removed[matchedKey] or 0)
     end
+    UnchainedHitListDB.list[cleanName] = nil
+    UnchainedHitListDB.removed[cleanName] = math.max(timestamp, UnchainedHitListDB.removed[cleanName] or 0)
 
     if hadEntry then
         ScheduleOwnLoginSummary(0, 1)
@@ -270,6 +388,7 @@ local function ApplyRemove(name, timestamp)
 end
 
 local function BroadcastFullSync()
+    EnsureDB()
     if not IsInGuild() then return end
 
     local queue = {}
@@ -320,7 +439,8 @@ local function BroadcastFullSync()
 end
 
 local function UpdateSightingInfo(name, unit)
-    local entry = UnchainedHitListDB.list[name]
+    local key = FindMatchingDBKey(name) or name
+    local entry = UnchainedHitListDB.list[key]
     if not entry then return end
 
     local now = time()
@@ -335,36 +455,39 @@ local function UpdateSightingInfo(name, unit)
 end
 
 local function CheckUnit(unit)
+    EnsureDB()
     if not UnitExists(unit) or not UnitIsPlayer(unit) then return end
-    if UnitIsFriend("player", unit) then return end
+    if UnitIsUnit("player", unit) then return end
 
     local name = NormalizeName(UnitName(unit))
-    if not name or not UnchainedHitListDB.list[name] then return end
+    local key = name and FindMatchingDBKey(name)
+    if not key or not UnchainedHitListDB.list[key] then return end
 
-    UpdateSightingInfo(name, unit)
+    UpdateSightingInfo(key, unit)
 
     local now = GetTime()
-    if lastAlert[name] and (now - lastAlert[name]) < ALERT_COOLDOWN then
+    if lastAlert[key] and (now - lastAlert[key]) < ALERT_COOLDOWN then
         return
     end
-    lastAlert[name] = now
+    lastAlert[key] = now
 
-    local info = UnchainedHitListDB.list[name]
-    local warningText = string.format("HIT LIST: %s (%s)", name, info.reason)
+    local info = UnchainedHitListDB.list[key]
+    local warningText = string.format("HIT LIST: %s (%s)", key, info.reason)
 
     RaidNotice_AddMessage(RaidWarningFrame, warningText, ChatTypeInfo["RAID_WARNING"])
     PlaySound(SOUNDKIT.RAID_WARNING, "Master")
-    Print(string.format("|cffff0000ALARM!|r %s gesichtet! Grund: |cffffcc00%s|r", ColorizeName(name, info.class), info.reason))
+    Print(string.format("|cffff0000ALARM!|r %s gesichtet! Grund: |cffffcc00%s|r", ColorizeName(key, info.class), info.reason))
 end
 
 -- ============================================================================
--- HAUPTFENSTER (KLASSISCHES KOS-LAYOUT)
+-- HAUPTFENSTER (LEANER KOS-STIL)
 -- ============================================================================
 local function CreateMainWindow()
     if mainWindow then return mainWindow end
+    EnsureDB()
 
     local f = CreateFrame("Frame", "UnchainedHitListMainFrame", UIParent, "BackdropTemplate")
-    f:SetSize(740, 470)
+    f:SetSize(616, 404)
     f:SetPoint("CENTER")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -377,110 +500,120 @@ local function CreateMainWindow()
     tinsert(UISpecialFrames, "UnchainedHitListMainFrame")
 
     f:SetBackdrop({
-        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background-Dark",
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
         edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Gold-Border",
         tile = true,
         tileSize = 32,
-        edgeSize = 32,
-        insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        edgeSize = 26,
+        insets = { left = 8, right = 8, top = 8, bottom = 8 },
     })
+    f:SetBackdropColor(0.14, 0.13, 0.12, 0.96)
 
-    -- Totenkopf-Emblem oben links
     local emblemFrame = CreateFrame("Frame", nil, f)
-    emblemFrame:SetSize(64, 64)
-    emblemFrame:SetPoint("TOPLEFT", -10, 10)
+    emblemFrame:SetSize(52, 52)
+    emblemFrame:SetPoint("TOPLEFT", -6, 6)
     emblemFrame:SetFrameLevel(f:GetFrameLevel() + 4)
 
     local skullIcon = emblemFrame:CreateTexture(nil, "ARTWORK")
-    skullIcon:SetSize(38, 38)
+    skullIcon:SetSize(32, 32)
     skullIcon:SetPoint("CENTER", 0, 0)
-    skullIcon:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
+    ApplyAddonIcon(skullIcon, "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
 
     local wreath = emblemFrame:CreateTexture(nil, "OVERLAY")
-    wreath:SetSize(64, 64)
+    wreath:SetSize(52, 52)
     wreath:SetPoint("CENTER", 0, 0)
     wreath:SetTexture("Interface\\AchievementFrame\\UI-Achievement-IconFrame")
 
-    -- Titel oben mittig
     local titleText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    titleText:SetPoint("TOP", 0, -16)
-    titleText:SetFont(titleText:GetFont(), 18, "OUTLINE")
+    titleText:SetPoint("TOP", 0, -13)
+    titleText:SetFont(titleText:GetFont(), 16, "OUTLINE")
     titleText:SetTextColor(1, 0.82, 0)
     titleText:SetText("Unchained Hit List")
 
-    -- Schließen-Button oben rechts
     local closeBtn = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    closeBtn:SetPoint("TOPRIGHT", -4, -4)
+    closeBtn:SetSize(24, 24)
+    closeBtn:SetPoint("TOPRIGHT", -3, -3)
     closeBtn:SetScript("OnClick", function() f:Hide() end)
 
-    -- Kopfzeile: Name-Eingabe + Add / Share / Remove
-    local nameLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    nameLabel:SetPoint("TOPLEFT", 58, -50)
-    nameLabel:SetText("Name")
-    nameLabel:SetTextColor(1, 0.82, 0)
-
     local nameBox = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
-    nameBox:SetSize(175, 22)
-    nameBox:SetPoint("LEFT", nameLabel, "RIGHT", 10, 0)
+    nameBox:SetSize(148, 22)
+    nameBox:SetPoint("TOPLEFT", 52, -39)
     nameBox:SetAutoFocus(false)
     nameBox:SetFontObject("ChatFontNormal")
 
-    local selectedName = nil
+    local placeholder = nameBox:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    placeholder:SetPoint("LEFT", 4, 0)
+    placeholder:SetText("Name...")
 
-    local function MakeActionButton(text, xOffset, onClick)
+    local selectedClassIdx = 1
+    local selectedKey = nil
+    local filterActive = false
+
+    local classCycleBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    classCycleBtn:SetSize(98, 22)
+    classCycleBtn:SetPoint("LEFT", nameBox, "RIGHT", 6, 0)
+    classCycleBtn:SetText(CLASS_LABELS[""])
+    classCycleBtn:SetScript("OnClick", function(self)
+        selectedClassIdx = (selectedClassIdx % #CLASS_ORDER) + 1
+        local cls = CLASS_ORDER[selectedClassIdx]
+        self:SetText(CLASS_LABELS[cls])
+        local r, g, b = GetClassRGB(cls)
+        self:GetFontString():SetTextColor(r, g, b)
+    end)
+
+    local function MakeTopButton(text, anchor, xOffset, onClick)
         local btn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        btn:SetSize(112, 24)
-        btn:SetPoint("TOPLEFT", xOffset, -48)
+        btn:SetSize(92, 22)
+        btn:SetPoint("LEFT", anchor, "RIGHT", xOffset, 0)
         btn:SetText(text)
         btn:SetScript("OnClick", onClick)
         return btn
     end
 
-    local addBtn = MakeActionButton("Add", 325, function()
+    local addBtn = MakeTopButton("Add", classCycleBtn, 8, function()
         local raw = strtrim(nameBox:GetText() or "")
+        local chosenClass = CLASS_ORDER[selectedClassIdx]
         if raw ~= "" then
-            AddTargetToHitList(raw, "KoS")
-            selectedName = NormalizeName(raw)
+            AddTargetToHitList(raw, "KoS", chosenClass)
+            selectedKey = FindMatchingDBKey(raw) or NormalizeName(raw)
+            filterActive = false
             nameBox:SetText("")
             nameBox:ClearFocus()
-        elseif UnitExists("target") and UnitIsPlayer("target") and not UnitIsFriend("player", "target") then
+        elseif UnitExists("target") and UnitIsPlayer("target") and not UnitIsUnit("player", "target") then
             AddCurrentTarget("KoS", "KoS")
-            selectedName = NormalizeName(UnitName("target"))
+            selectedKey = FindMatchingDBKey(UnitName("target")) or NormalizeName(UnitName("target"))
         else
-            Print("Namen eingeben oder feindlichen Spieler anvisieren.")
+            Print("Namen eingeben oder Spieler anvisieren.")
         end
     end)
 
-    MakeActionButton("Share", 447, function()
+    local shareBtn = MakeTopButton("Share", addBtn, 6, function()
         BroadcastFullSync()
         SendSyncMessage("REQ")
         Print("Liste mit der Gilde synchronisiert.")
     end)
 
-    MakeActionButton("Remove", 569, function()
+    MakeTopButton("Remove", shareBtn, 6, function()
         local raw = strtrim(nameBox:GetText() or "")
-        local targetToRemove = (raw ~= "" and raw) or selectedName
-        if targetToRemove then
-            RemoveTargetFromHitList(targetToRemove)
-            if NormalizeName(targetToRemove) == selectedName then
-                selectedName = nil
-            end
+        local targetToRemove = selectedKey or (raw ~= "" and raw)
+        if not targetToRemove then return end
+
+        if RemoveTargetFromHitList(targetToRemove) then
+            selectedKey = nil
+            filterActive = false
             nameBox:SetText("")
             nameBox:ClearFocus()
-        else
-            Print("Eintrag auswählen oder Namen in das Feld 'Name' eintippen.")
         end
     end)
 
     nameBox:SetScript("OnEnterPressed", function() addBtn:Click() end)
 
-    -- Tabellen-Kopfzeilen (Name | Type | Last seen | Zone | Notes)
     local headerBar = CreateFrame("Frame", nil, f)
-    headerBar:SetSize(704, 24)
-    headerBar:SetPoint("TOPLEFT", 18, -84)
+    headerBar:SetSize(584, 20)
+    headerBar:SetPoint("TOPLEFT", 16, -68)
 
     local function AddColHeader(label, x, width, align)
-        local fs = headerBar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        local fs = headerBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         fs:SetPoint("LEFT", x, 0)
         fs:SetWidth(width)
         fs:SetJustifyH(align or "LEFT")
@@ -490,19 +623,17 @@ local function CreateMainWindow()
     end
 
     AddColHeader("Name", 8, 210, "LEFT")
-    AddColHeader("Type", 222, 65, "LEFT")
-    AddColHeader("Last seen", 292, 145, "LEFT")
-    AddColHeader("Zone", 442, 185, "LEFT")
-    AddColHeader("Notes", 632, 65, "CENTER")
+    AddColHeader("Last seen", 224, 140, "LEFT")
+    AddColHeader("Zone", 368, 150, "LEFT")
+    AddColHeader("Notes", 518, 42, "CENTER")
 
-    -- Hauptbereich (Players / Guilds / Stats / Honor / Options)
     local currentTab = "Players"
     local tabPanels = {}
     local tabButtons = {}
 
     local playersPanel = CreateFrame("Frame", nil, f, "BackdropTemplate")
-    playersPanel:SetSize(704, 316)
-    playersPanel:SetPoint("TOPLEFT", 18, -110)
+    playersPanel:SetSize(584, 270)
+    playersPanel:SetPoint("TOPLEFT", 16, -90)
     playersPanel:SetBackdrop({
         bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
         edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
@@ -511,8 +642,8 @@ local function CreateMainWindow()
         edgeSize = 12,
         insets = { left = 4, right = 4, top = 4, bottom = 4 },
     })
-    playersPanel:SetBackdropColor(0.05, 0.05, 0.06, 0.78)
-    playersPanel:SetBackdropBorderColor(0.45, 0.45, 0.45, 0.8)
+    playersPanel:SetBackdropColor(0.04, 0.04, 0.05, 0.88)
+    playersPanel:SetBackdropBorderColor(0.55, 0.45, 0.20, 0.85)
     tabPanels["Players"] = playersPanel
 
     local scrollFrame = CreateFrame("ScrollFrame", nil, playersPanel, "UIPanelScrollFrameTemplate")
@@ -520,15 +651,15 @@ local function CreateMainWindow()
     scrollFrame:SetPoint("BOTTOMRIGHT", -26, 6)
 
     local content = CreateFrame("Frame", nil, scrollFrame)
-    content:SetSize(666, 300)
+    content:SetSize(546, 256)
     scrollFrame:SetScrollChild(content)
 
     local rowPool = {}
 
     local function CreateInfoPanel(tabName, title)
         local panel = CreateFrame("Frame", nil, f, "BackdropTemplate")
-        panel:SetSize(704, 316)
-        panel:SetPoint("TOPLEFT", 18, -110)
+        panel:SetSize(584, 270)
+        panel:SetPoint("TOPLEFT", 16, -90)
         panel:SetBackdrop({
             bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
             edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
@@ -537,17 +668,17 @@ local function CreateMainWindow()
             edgeSize = 12,
             insets = { left = 4, right = 4, top = 4, bottom = 4 },
         })
-        panel:SetBackdropColor(0.05, 0.05, 0.06, 0.78)
-        panel:SetBackdropBorderColor(0.45, 0.45, 0.45, 0.8)
+        panel:SetBackdropColor(0.04, 0.04, 0.05, 0.88)
+        panel:SetBackdropBorderColor(0.55, 0.45, 0.20, 0.85)
         panel:Hide()
 
         panel.heading = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        panel.heading:SetPoint("TOPLEFT", 18, -18)
+        panel.heading:SetPoint("TOPLEFT", 16, -16)
         panel.heading:SetText(title)
 
         panel.body = panel:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
-        panel.body:SetPoint("TOPLEFT", 18, -48)
-        panel.body:SetWidth(665)
+        panel.body:SetPoint("TOPLEFT", 16, -44)
+        panel.body:SetWidth(548)
         panel.body:SetJustifyH("LEFT")
         panel.body:SetJustifyV("TOP")
 
@@ -555,14 +686,13 @@ local function CreateMainWindow()
         return panel
     end
 
-    local guildPanel = CreateInfoPanel("Guilds", "Gilden-Synchronisation (Unchained)")
-    local statsPanel = CreateInfoPanel("Stats", "Statistik")
-    local honorPanel = CreateInfoPanel("Honor", "Letzte Sichtungen")
+    local guildInfoPanel = CreateInfoPanel("Gildeninfo", "Gildeninfo & Synchronisation")
+    local statsPanel = CreateInfoPanel("Stats", "Statistik & Letzte Sichtungen")
     local optionsPanel = CreateInfoPanel("Options", "Optionen")
 
     local optDebugBtn = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
-    optDebugBtn:SetSize(160, 24)
-    optDebugBtn:SetPoint("TOPLEFT", 18, -115)
+    optDebugBtn:SetSize(155, 24)
+    optDebugBtn:SetPoint("TOPLEFT", 16, -105)
     optDebugBtn:SetText("Debug-Log: AUS")
     optDebugBtn:SetScript("OnClick", function(self)
         debugMode = not debugMode
@@ -570,8 +700,8 @@ local function CreateMainWindow()
     end)
 
     local optClearBtn = CreateFrame("Button", nil, optionsPanel, "UIPanelButtonTemplate")
-    optClearBtn:SetSize(160, 24)
-    optClearBtn:SetPoint("LEFT", optDebugBtn, "RIGHT", 12, 0)
+    optClearBtn:SetSize(165, 24)
+    optClearBtn:SetPoint("LEFT", optDebugBtn, "RIGHT", 10, 0)
     optClearBtn:SetText("Lokale Liste leeren")
     optClearBtn:SetScript("OnClick", function()
         StaticPopupDialogs["UHL_CONFIRM_CLEAR"] = {
@@ -579,9 +709,10 @@ local function CreateMainWindow()
             button1 = "Ja, leeren",
             button2 = "Abbrechen",
             OnAccept = function()
+                EnsureDB()
                 UnchainedHitListDB.list = {}
                 UnchainedHitListDB.removed = {}
-                selectedName = nil
+                selectedKey = nil
                 Print("Lokale Liste geleert.")
                 if RefreshListUI then RefreshListUI() end
             end,
@@ -621,6 +752,7 @@ local function CreateMainWindow()
     }
 
     local function RefreshSubPanels()
+        EnsureDB()
         local total = 0
         local seenCount = 0
         local contributors = {}
@@ -645,37 +777,42 @@ local function CreateMainWindow()
         for k in pairs(contributors) do table.insert(contribNames, k) end
         table.sort(contribNames)
 
-        guildPanel.body:SetText(string.format(
-            "Gildenstatus: %s\nSync-Kanal: Gilde (automatisch beim Login & in Echtzeit)\nAktive Einträge: %d\nBeteiligte Gildenmitglieder: %s",
+        guildInfoPanel.body:SetText(string.format(
+            "Gildenstatus: %s\nSync-Kanal: Gilde (automatisch beim Login & in Echtzeit)\nAktive Ziele auf der Liste: %d\nBeteiligte Gildenmitglieder: %s",
             IsInGuild() and "|cff00ff00Verbunden|r" or "|cffff6666Keine Gilde|r",
             total,
             (#contribNames > 0) and table.concat(contribNames, ", ") or "-"
         ))
 
-        statsPanel.body:SetText(string.format(
-            "Einträge insgesamt: %d\nDavon bereits gesichtet: %d\nNoch nie gesichtet: %d",
-            total,
-            seenCount,
-            total - seenCount
-        ))
-
-        local lines = {}
-        for i = 1, math.min(10, #recentList) do
-            local item = recentList[i]
-            table.insert(lines, string.format("%s — %s (%s)",
-                FormatLastSeen(item.info.lastSeen),
-                ColorizeName(item.name, item.info.class),
-                (item.info.zone ~= "" and item.info.zone or "-")
-            ))
+        local lines = {
+            string.format("Einträge gesamt: %d   |   Gesichtet: %d   |   Ungesehen: %d", total, seenCount, total - seenCount),
+            " ",
+            "|cffffd100Letzte Sichtungen:|r",
+        }
+        if #recentList == 0 then
+            table.insert(lines, "Noch keine Sichtungen protokolliert.")
+        else
+            for i = 1, math.min(7, #recentList) do
+                local item = recentList[i]
+                table.insert(lines, string.format("%s — %s (%s)",
+                    FormatLastSeen(item.info.lastSeen),
+                    ColorizeName(item.name, item.info.class),
+                    (item.info.zone ~= "" and item.info.zone or "-")
+                ))
+            end
         end
-        honorPanel.body:SetText(#lines > 0 and table.concat(lines, "\n") or "Noch keine Sichtungen protokolliert.")
+        statsPanel.body:SetText(table.concat(lines, "\n"))
 
-        optionsPanel.body:SetText("Schnell-Befehle: /uhlt [Grund], /uhl add <Name> <Grund>, /uhl remove <Name>, /uhl list, /uhl sync")
+        optionsPanel.body:SetText("Befehle: /uhl (Menü), /uhlt [Grund] (Ziel hinzufügen), /uhl remove <Name>, /uhl sync\nTipp: Klicke in der Liste auf das Klassen-Icon, um die Klasse & Farbe manuell durchzuschalten.")
         optDebugBtn:SetText("Debug-Log: " .. (debugMode and "AN" or "AUS"))
     end
 
     RefreshListUI = function()
         if not f:IsShown() then return end
+        EnsureDB()
+
+        local currentInput = strtrim(nameBox:GetText() or "")
+        placeholder:SetShown(currentInput == "")
 
         for name, panel in pairs(tabPanels) do
             panel:SetShown(name == currentTab)
@@ -696,11 +833,13 @@ local function CreateMainWindow()
             row:Hide()
         end
 
-        local filterText = strtrim(nameBox:GetText() or "")
+        local filterText = filterActive and currentInput or ""
         local sortedEntries = {}
-        for name, info in pairs(UnchainedHitListDB.list) do
-            if filterText == "" or name:find(filterText, 1, true) then
-                table.insert(sortedEntries, { name = name, info = info })
+        for dbKey, info in pairs(UnchainedHitListDB.list) do
+            if type(dbKey) == "string" and dbKey ~= "" and type(info) == "table" then
+                if filterText == "" or dbKey:find(filterText, 1, true) then
+                    table.insert(sortedEntries, { key = dbKey, info = info })
+                end
             end
         end
 
@@ -710,74 +849,81 @@ local function CreateMainWindow()
             if aSeen ~= bSeen then
                 return aSeen > bSeen
             end
-            return a.name < b.name
+            return a.key < b.key
         end)
 
         local yOffset = 0
         for idx, item in ipairs(sortedEntries) do
-            local name = item.name
+            local dbKey = item.key
             local info = item.info
             local row = rowPool[idx]
 
             if not row then
                 row = CreateFrame("Button", nil, content)
-                row:SetSize(666, 22)
+                row:SetSize(546, 22)
+                row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
                 row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
                 row.highlight:SetAllPoints()
-                row.highlight:SetColorTexture(1, 1, 1, 0.10)
+                row.highlight:SetColorTexture(1, 1, 1, 0.08)
 
                 row.selectedTex = row:CreateTexture(nil, "BACKGROUND")
                 row.selectedTex:SetAllPoints()
-                row.selectedTex:SetColorTexture(1, 0.82, 0, 0.16)
+                row.selectedTex:SetColorTexture(0.75, 0.58, 0.08, 0.24)
                 row.selectedTex:Hide()
 
                 row.stripeTex = row:CreateTexture(nil, "BACKGROUND")
                 row.stripeTex:SetAllPoints()
-                row.stripeTex:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.05 or 0.015)
+                row.stripeTex:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.04 or 0.01)
 
-                row.icon = row:CreateTexture(nil, "ARTWORK")
-                row.icon:SetSize(16, 16)
-                row.icon:SetPoint("LEFT", 6, 0)
+                row.classBtn = CreateFrame("Button", nil, row)
+                row.classBtn:SetSize(18, 18)
+                row.classBtn:SetPoint("LEFT", 4, 0)
+                row.classBtn:SetFrameLevel(row:GetFrameLevel() + 2)
+
+                row.icon = row.classBtn:CreateTexture(nil, "ARTWORK")
+                row.icon:SetAllPoints()
 
                 row.nameText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
-                row.nameText:SetPoint("LEFT", row.icon, "RIGHT", 6, 0)
-                row.nameText:SetWidth(188)
+                row.nameText:SetPoint("LEFT", row.classBtn, "RIGHT", 6, 0)
+                row.nameText:SetWidth(182)
                 row.nameText:SetJustifyH("LEFT")
 
-                row.typeText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
-                row.typeText:SetPoint("LEFT", 214, 0)
-                row.typeText:SetWidth(60)
-                row.typeText:SetJustifyH("LEFT")
-                row.typeText:SetTextColor(1, 0.82, 0)
-
                 row.seenText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
-                row.seenText:SetPoint("LEFT", 284, 0)
-                row.seenText:SetWidth(145)
+                row.seenText:SetPoint("LEFT", 216, 0)
+                row.seenText:SetWidth(140)
                 row.seenText:SetJustifyH("LEFT")
-                row.seenText:SetTextColor(0.9, 0.9, 0.9)
+                row.seenText:SetTextColor(0.92, 0.92, 0.92)
 
                 row.zoneText = row:CreateFontString(nil, "OVERLAY", "ChatFontNormal")
-                row.zoneText:SetPoint("LEFT", 434, 0)
-                row.zoneText:SetWidth(180)
+                row.zoneText:SetPoint("LEFT", 360, 0)
+                row.zoneText:SetWidth(142)
                 row.zoneText:SetJustifyH("LEFT")
-                row.zoneText:SetTextColor(0.9, 0.9, 0.9)
+                row.zoneText:SetTextColor(0.92, 0.92, 0.92)
 
                 row.noteBtn = CreateFrame("Button", nil, row)
                 row.noteBtn:SetSize(18, 18)
-                row.noteBtn:SetPoint("LEFT", 632, 0)
+                row.noteBtn:SetPoint("LEFT", 506, 0)
+                row.noteBtn:SetFrameLevel(row:GetFrameLevel() + 2)
 
                 row.noteIcon = row.noteBtn:CreateTexture(nil, "ARTWORK")
                 row.noteIcon:SetAllPoints()
                 row.noteIcon:SetTexture("Interface\\Buttons\\UI-GuildButton-PublicNote-Up")
 
+                row.quickDelBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+                row.quickDelBtn:SetSize(18, 18)
+                row.quickDelBtn:SetPoint("LEFT", 526, 0)
+                row.quickDelBtn:SetFrameLevel(row:GetFrameLevel() + 2)
+                row.quickDelBtn:SetText("X")
+
                 rowPool[idx] = row
             end
 
+            row.entryKey = dbKey
             row:SetPoint("TOPLEFT", 0, -yOffset)
-            row.selectedTex:SetShown(name == selectedName)
+            row.selectedTex:SetShown(dbKey == selectedKey)
 
-            if info.class and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[info.class] then
+            if info.class and info.class ~= "" and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[info.class] then
                 row.icon:SetTexture("Interface\\Glues\\CharacterCreate\\UI-CharacterCreate-Classes")
                 row.icon:SetTexCoord(unpack(CLASS_ICON_TCOORDS[info.class]))
             else
@@ -785,17 +931,34 @@ local function CreateMainWindow()
                 row.icon:SetTexCoord(0, 1, 0, 1)
             end
 
-            row.nameText:SetText(ColorizeName(name, info.class))
-            row.typeText:SetText(info.type or "KoS")
+            row.nameText:SetText(ColorizeName(dbKey, info.class))
             row.seenText:SetText(FormatLastSeen(info.lastSeen))
             row.zoneText:SetText((info.zone and info.zone ~= "") and info.zone or "-")
 
+            row.classBtn:SetScript("OnClick", function()
+                local targetKey = row.entryKey
+                local entry = targetKey and UnchainedHitListDB.list[targetKey]
+                if not entry then return end
+                local curIdx = 1
+                for i, c in ipairs(CLASS_ORDER) do
+                    if c == (entry.class or "") then
+                        curIdx = i
+                        break
+                    end
+                end
+                local nextClass = CLASS_ORDER[(curIdx % #CLASS_ORDER) + 1]
+                AddTargetToHitList(targetKey, entry.reason, nextClass, entry.zone, entry.lastSeen)
+            end)
+
             row.noteBtn:SetScript("OnEnter", function(self)
+                local targetKey = row.entryKey
+                local entry = targetKey and UnchainedHitListDB.list[targetKey]
+                if not entry then return end
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                GameTooltip:AddLine(name, 1, 0.82, 0)
-                GameTooltip:AddLine("Grund / Notiz: " .. (info.reason or "-"), 1, 1, 1, true)
-                if info.by and info.by ~= "?" then
-                    GameTooltip:AddLine("Eingetragen von: " .. info.by, 0.7, 0.7, 0.7)
+                GameTooltip:AddLine(ColorizeName(targetKey, entry.class))
+                GameTooltip:AddLine("Grund / Notiz: " .. (entry.reason or "-"), 1, 1, 1, true)
+                if entry.by and entry.by ~= "?" then
+                    GameTooltip:AddLine("Eingetragen von: " .. entry.by, 0.7, 0.7, 0.7)
                 end
                 GameTooltip:AddLine("Klicken zum Bearbeiten", 0.5, 0.8, 1)
                 GameTooltip:Show()
@@ -804,48 +967,65 @@ local function CreateMainWindow()
                 GameTooltip:Hide()
             end)
             row.noteBtn:SetScript("OnClick", function()
-                selectedName = name
-                StaticPopup_Show("UHL_EDIT_NOTE", name, nil, name)
+                local targetKey = row.entryKey
+                if not targetKey then return end
+                selectedKey = targetKey
+                StaticPopup_Show("UHL_EDIT_NOTE", targetKey, nil, targetKey)
+            end)
+
+            row.quickDelBtn:SetScript("OnClick", function()
+                local targetKey = row.entryKey
+                if not targetKey then return end
+                if RemoveTargetFromHitList(targetKey) and selectedKey == targetKey then
+                    selectedKey = nil
+                end
             end)
 
             row:SetScript("OnClick", function(_, button)
+                local targetKey = row.entryKey
+                if not targetKey then return end
                 if button == "RightButton" then
-                    RemoveTargetFromHitList(name)
+                    if RemoveTargetFromHitList(targetKey) and selectedKey == targetKey then
+                        selectedKey = nil
+                    end
                 else
-                    selectedName = name
-                    nameBox:SetText(name)
+                    selectedKey = targetKey
+                    filterActive = false
+                    nameBox:SetText(targetKey)
                     RefreshListUI()
                 end
             end)
-            row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 
             row:Show()
             yOffset = yOffset + 23
         end
 
-        content:SetHeight(math.max(yOffset, 300))
+        content:SetHeight(math.max(yOffset, 256))
     end
 
     nameBox:SetScript("OnTextChanged", function(_, userInput)
-        if userInput and currentTab == "Players" and f:IsShown() then
-            RefreshListUI()
+        if userInput then
+            filterActive = true
+            selectedKey = nil
+            if currentTab == "Players" and f:IsShown() then
+                RefreshListUI()
+            end
         end
     end)
 
-    -- Untere Reiterleiste (Players | Guilds | Stats | Honor | Options)
-    local tabNames = { "Players", "Guilds", "Stats", "Honor", "Options" }
-    local tabX = 18
+    local tabNames = { "Players", "Gildeninfo", "Stats", "Options" }
+    local tabX = 16
     for _, tName in ipairs(tabNames) do
         local tBtn = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        tBtn:SetSize(136, 26)
-        tBtn:SetPoint("BOTTOMLEFT", tabX, 14)
+        tBtn:SetSize(141, 24)
+        tBtn:SetPoint("BOTTOMLEFT", tabX, 12)
         tBtn:SetText(tName)
         tBtn:SetScript("OnClick", function()
             currentTab = tName
             RefreshListUI()
         end)
         tabButtons[tName] = tBtn
-        tabX = tabX + 141
+        tabX = tabX + 147
     end
 
     f:SetScript("OnShow", RefreshListUI)
@@ -870,7 +1050,7 @@ local function SetupUnitPopup()
         local function AddMenuOption(_, rootDescription, contextData)
             local name = contextData and contextData.name
             local unit = contextData and contextData.unit
-            if not name and unit and UnitExists(unit) and UnitIsPlayer(unit) and not UnitIsFriend("player", unit) then
+            if not name and unit and UnitExists(unit) and UnitIsPlayer(unit) and not UnitIsUnit("player", unit) then
                 name = UnitName(unit)
             end
             if name and NormalizeName(name) ~= NormalizeName(UnitName("player")) then
@@ -885,7 +1065,7 @@ local function SetupUnitPopup()
             end
         end
 
-        for _, menuTag in ipairs({ "MENU_UNIT_PLAYER", "MENU_UNIT_ENEMY_PLAYER", "MENU_CHAT_ROSTER", "MENU_UNIT_FRIEND" }) do
+        for _, menuTag in ipairs({ "MENU_UNIT_PLAYER", "MENU_UNIT_ENEMY_PLAYER", "MENU_CHAT_ROSTER", "MENU_UNIT_FRIEND", "MENU_UNIT_PARTY", "MENU_UNIT_RAID" }) do
             pcall(Menu.ModifyMenu, menuTag, AddMenuOption)
         end
     end
@@ -895,6 +1075,9 @@ end
 -- MINIMAP BUTTON
 -- ============================================================================
 local function CreateMinimapButton()
+    if _G["UnchainedHitListMinimapButton"] then return end
+    EnsureDB()
+
     local btn = CreateFrame("Button", "UnchainedHitListMinimapButton", Minimap)
     btn:SetSize(32, 32)
     btn:SetFrameStrata("MEDIUM")
@@ -907,9 +1090,9 @@ local function CreateMinimapButton()
     overlay:SetPoint("TOPLEFT")
 
     local icon = btn:CreateTexture(nil, "BACKGROUND")
-    icon:SetSize(20, 20)
-    icon:SetTexture("Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
+    icon:SetSize(22, 22)
     icon:SetPoint("CENTER", 0, 1)
+    ApplyAddonIcon(icon, "Interface\\TargetingFrame\\UI-RaidTargetingIcon_8")
 
     local function UpdatePosition()
         local angle = math.rad(UnchainedHitListDB.minimapAngle or 220)
@@ -972,19 +1155,17 @@ frame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
 
 frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
     if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
-        UnchainedHitListDB = UnchainedHitListDB or {}
-        UnchainedHitListDB.list = UnchainedHitListDB.list or {}
-        UnchainedHitListDB.removed = UnchainedHitListDB.removed or {}
-        UnchainedHitListDB.minimapAngle = UnchainedHitListDB.minimapAngle or 220
+        EnsureDB()
         CreateMinimapButton()
         SetupUnitPopup()
 
     elseif event == "PLAYER_ENTERING_WORLD" then
+        EnsureDB()
+        CreateMinimapButton()
         if IsInGuild() and not ownLoginSyncPending then
             ownLoginSyncPending = true
             loginSyncStats.added = 0
             loginSyncStats.removed = 0
-            loginSyncStats.anyPacket = false
             ownLoginSyncTimer = C_Timer.NewTimer(1.5, EmitOwnLoginSummary)
 
             C_Timer.After(4, function()
@@ -1014,18 +1195,18 @@ frame:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             local body = message:sub(6)
             for chunk in string.gmatch(body, "[^;]+") do
                 local cmd, p1, p2, p3, p4, p5, p6, p7 = strsplit("|", chunk)
-                if cmd == "A" then
+                if cmd == "A" and p1 and p1 ~= "" then
                     ApplyAdd(p1, p2, p3, p4, p5, p6, p7)
-                elseif cmd == "D" then
+                elseif cmd == "D" and p1 and p1 ~= "" then
                     ApplyRemove(p1, p2)
                 end
             end
 
         else
             local cmd, p1, p2, p3, p4, p5, p6, p7 = strsplit("|", message)
-            if cmd == "ADD" or cmd == "A" then
+            if (cmd == "ADD" or cmd == "A") and p1 and p1 ~= "" then
                 ApplyAdd(p1, p2, p3, p4, p5, p6, p7)
-            elseif cmd == "DEL" or cmd == "D" then
+            elseif (cmd == "DEL" or cmd == "D") and p1 and p1 ~= "" then
                 ApplyRemove(p1, p2)
             end
         end
@@ -1049,6 +1230,7 @@ end
 
 SLASH_UNCHAINEDHITLIST1 = "/uhl"
 SlashCmdList["UNCHAINEDHITLIST"] = function(input)
+    EnsureDB()
     local cmd, rest = strsplit(" ", strtrim(input), 2)
     cmd = (cmd or ""):lower()
 
